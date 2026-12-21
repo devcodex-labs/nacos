@@ -1,6 +1,6 @@
 {
   "name": "@devcodex/nacos",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "description": "Official Nacos plugin for VextJS — service registry/discovery and dynamic config management",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -71,7 +71,7 @@
   "devDependencies": {
     "@types/node": "22.19.17",
     "typescript": "5.9.3",
-    "vextjs": "0.3.26",
+    "vextjs": "2.2.0",
     "vitest": "3.2.6"
   }
 }

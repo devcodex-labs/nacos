@@ -4,6 +4,14 @@ All notable changes to `@devcodex/nacos` will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.11] — 2026-12-21
+
+### Fixed
+
+- Attach the remote configuration object during plugin setup so Nacos subscriptions can update it after startup, including when every initial fetch is empty or fails.
+- Normalize the public namespace to the Config API's empty tenant so long polling detects newly published configuration.
+- Run development verification against VextJS 2.2.0 while retaining the existing peer range.
+
 ## [0.2.10] — 2026-08-20
 
 ### 修复

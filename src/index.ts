@@ -253,9 +253,11 @@ function createConfigClientOptions(options: {
   username?: string;
   password?: string;
 }) {
+  const namespace = options.namespace ?? DEFAULT_NAMESPACE;
   return {
     serverAddr: options.serverAddr,
-    namespace: options.namespace ?? DEFAULT_NAMESPACE,
+    // The Config API stores public keys under an empty tenant, including long polling.
+    namespace: namespace === DEFAULT_NAMESPACE ? "" : namespace,
     username: options.username,
     password: options.password,
   };
@@ -392,6 +394,10 @@ export function nacosPlugin(options: Partial<NacosPluginOptions> = {}) {
 
       // ── 2. 配置中心（config 配置存在时，先处理）─────────
       if (configEntries.length > 0) {
+        const remoteConfigState: Record<string, unknown> = {};
+        // Subscriptions can deliver the first valid value after setup has closed.
+        app.extend("remoteConfig", remoteConfigState);
+
         const configClient = new NacosConfigClient(
           createConfigClientOptions({
             serverAddr: opts.serverAddr,
@@ -403,8 +409,6 @@ export function nacosPlugin(options: Partial<NacosPluginOptions> = {}) {
         // ❌ NacosConfigClient 在 nacos@2.6.1 中没有 ready() 方法
 
         const state = new Map<string, Record<string, unknown>>();
-        const remoteConfigState: Record<string, unknown> = {};
-        let remoteConfigAttached = false;
 
         const syncRemoteConfig = () => {
           const merged = mergeConfigEntries(configEntries, state);
@@ -412,11 +416,6 @@ export function nacosPlugin(options: Partial<NacosPluginOptions> = {}) {
             delete remoteConfigState[key];
           }
           Object.assign(remoteConfigState, merged);
-
-          if (!remoteConfigAttached) {
-            app.extend("remoteConfig", remoteConfigState);
-            remoteConfigAttached = true;
-          }
         };
 
         for (const entry of configEntries) {

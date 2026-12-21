@@ -1,4 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { VextPluginContext } from "vextjs";
+import type { NacosPluginOptions } from "../src/index.js";
+
+const setupContext = { signal: new AbortController().signal };
 
 const mockLoadNacosModule = vi.fn();
 const mockNacosConfigClient = vi.fn(() => ({
@@ -25,8 +29,8 @@ vi.mock("vextjs", () => ({
   definePlugin: (plugin: unknown) => plugin,
 }));
 
-function createAppMock(nacos: Record<string, unknown>) {
-  return {
+function createAppMock(nacos: NacosPluginOptions) {
+  const app = {
     config: { nacos },
     logger: {
       debug: vi.fn(),
@@ -37,6 +41,7 @@ function createAppMock(nacos: Record<string, unknown>) {
     extend: vi.fn(),
     onClose: vi.fn(),
   };
+  return app as typeof app & VextPluginContext;
 }
 
 describe("nacos lazy import", () => {
@@ -49,7 +54,7 @@ describe("nacos lazy import", () => {
     const { nacosPlugin } = await import("../src/index.js");
     const app = createAppMock({});
 
-    await nacosPlugin().setup(app as never);
+    await nacosPlugin().setup(app, setupContext);
 
     expect(mockLoadNacosModule).not.toHaveBeenCalled();
     expect(mockNacosConfigClient).not.toHaveBeenCalled();
@@ -63,7 +68,7 @@ describe("nacos lazy import", () => {
       config: { dataId: "base.json" },
     });
 
-    await nacosPlugin().setup(app as never);
+    await nacosPlugin().setup(app, setupContext);
 
     expect(mockLoadNacosModule).toHaveBeenCalledTimes(1);
     expect(mockNacosConfigClient).toHaveBeenCalledTimes(1);

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { VextApp, VextPluginContext } from "vextjs";
 
 const mockGetConfig = vi.fn();
 const mockSubscribe = vi.fn();
@@ -37,11 +38,14 @@ vi.mock("vextjs", () => ({
 import {
   createNacosBootstrapProvider,
   nacosPlugin,
+  type NacosPluginOptions,
 } from "../src/index.js";
 
-function createAppMock(nacos: Record<string, unknown>) {
+const setupContext = { signal: new AbortController().signal };
+
+function createAppMock(nacos: NacosPluginOptions) {
   const closeHandlers: Array<() => Promise<void> | void> = [];
-  const app: any = {
+  const app = {
     config: { nacos },
     logger: {
       debug: vi.fn(),
@@ -60,7 +64,10 @@ function createAppMock(nacos: Record<string, unknown>) {
     }),
   };
 
-  return { app, closeHandlers };
+  return {
+    app: app as typeof app & VextPluginContext & Pick<VextApp, "nacos" | "remoteConfig">,
+    closeHandlers,
+  };
 }
 
 describe("createNacosBootstrapProvider", () => {
@@ -83,6 +90,19 @@ describe("createNacosBootstrapProvider", () => {
 
     expect(mockLoadNacosModule).toHaveBeenCalledTimes(1);
     expect(mockNacosConfigClient).toHaveBeenCalledTimes(1);
+    expect(mockNacosConfigClient).toHaveBeenCalledWith(expect.objectContaining({ namespace: "" }));
+  });
+
+  it("preserves an explicit non-public configuration namespace", async () => {
+    mockGetConfig.mockResolvedValue("");
+    await createNacosBootstrapProvider({
+      serverAddr: "127.0.0.1:8848",
+      namespace: "team-config",
+      config: { dataId: "settings.json" },
+    }).load();
+    expect(mockNacosConfigClient).toHaveBeenCalledWith(
+      expect.objectContaining({ namespace: "team-config" }),
+    );
   });
 
   it("loads and deep merges config + configs in declaration order", async () => {
@@ -187,12 +207,13 @@ describe("nacosPlugin", () => {
       service: { name: "svc", ip: "127.0.0.1", port: 3000 },
     });
 
-    await nacosPlugin().setup(app as never);
+    await nacosPlugin().setup(app, setupContext);
 
     expect(mockLoadNacosModule).not.toHaveBeenCalled();
     expect(mockNacosConfigClient).not.toHaveBeenCalled();
     expect(mockNacosNamingClient).not.toHaveBeenCalled();
     expect(app.onClose).not.toHaveBeenCalled();
+    expect(app.extend).not.toHaveBeenCalled();
     expect(app.logger.debug).toHaveBeenCalledWith(expect.stringContaining("disabled"));
   });
 
@@ -201,7 +222,7 @@ describe("nacosPlugin", () => {
       config: { dataId: "base.json" },
     });
 
-    await nacosPlugin().setup(app as never);
+    await nacosPlugin().setup(app, setupContext);
 
     expect(mockLoadNacosModule).not.toHaveBeenCalled();
     expect(mockNacosConfigClient).not.toHaveBeenCalled();
@@ -214,7 +235,7 @@ describe("nacosPlugin", () => {
       serverAddr: "127.0.0.1:8848",
     });
 
-    await nacosPlugin().setup(app as never);
+    await nacosPlugin().setup(app, setupContext);
 
     expect(mockLoadNacosModule).not.toHaveBeenCalled();
     expect(mockNacosConfigClient).not.toHaveBeenCalled();
@@ -259,7 +280,7 @@ describe("nacosPlugin", () => {
     });
 
     const plugin = nacosPlugin();
-    await plugin.setup(app as never);
+    await plugin.setup(app, setupContext);
 
     expect(app.remoteConfig).toEqual({
       logger: { level: "info" },
@@ -314,6 +335,35 @@ describe("nacosPlugin", () => {
     expect(mockCloseConfig).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["empty", "failed"])("updates after all initial fetches are %s", async (initial) => {
+    mockGetConfig.mockImplementation(async () => {
+      if (initial === "failed") throw new Error("initial fetch failed");
+      return "";
+    });
+    mockSubscribe.mockImplementation(() => undefined);
+    const { app } = createAppMock({
+      serverAddr: "127.0.0.1:8848",
+      namespace: "public",
+      configs: [{ dataId: "base.json" }, { dataId: "override.json" }],
+    });
+
+    await nacosPlugin().setup(app, setupContext);
+    expect(mockNacosConfigClient).toHaveBeenCalledWith(expect.objectContaining({ namespace: "" }));
+    const original = app.remoteConfig;
+    expect(original).toEqual({});
+    app.extend.mockImplementation(() => {
+      throw new Error("setup context is closed");
+    });
+
+    const updateBase = mockSubscribe.mock.calls[0]![1];
+    const updateOverride = mockSubscribe.mock.calls[1]![1];
+    updateBase('{"base":true,"shared":"base"}');
+    updateOverride('{"shared":"override"}');
+    expect(app.remoteConfig).toBe(original);
+    expect(app.remoteConfig).toEqual({ base: true, shared: "override" });
+    expect(app.extend).toHaveBeenCalledTimes(1);
+  });
+
   it("registers and deregisters service when service config exists", async () => {
     mockReady.mockResolvedValue(undefined);
     mockRegisterInstance.mockResolvedValue(undefined);
@@ -331,9 +381,10 @@ describe("nacosPlugin", () => {
       },
     });
 
-    await nacosPlugin().setup(app as never);
+    await nacosPlugin().setup(app, setupContext);
 
     expect(mockNacosNamingClient).toHaveBeenCalledTimes(1);
+    expect(mockNacosNamingClient).toHaveBeenCalledWith(expect.objectContaining({ namespace: "public" }));
     expect(mockReady).toHaveBeenCalledTimes(1);
     expect(mockRegisterInstance).toHaveBeenCalledWith(
       "order-service",
@@ -341,7 +392,7 @@ describe("nacosPlugin", () => {
       "DEFAULT_GROUP",
     );
 
-    await expect(app.nacos.discover("user-service")).resolves.toBe("http://10.0.0.5:3001");
+    await expect(app.nacos?.discover("user-service")).resolves.toBe("http://10.0.0.5:3001");
 
     await closeHandlers[0]?.();
     expect(mockDeregisterInstance).toHaveBeenCalledWith(
@@ -367,7 +418,7 @@ describe("nacosPlugin", () => {
       },
     });
 
-    await nacosPlugin().setup(app as never);
+    await nacosPlugin().setup(app, setupContext);
     await expect(closeHandlers[0]!()).resolves.toBeUndefined();
 
     expect(mockDeregisterInstance).toHaveBeenCalledTimes(1);

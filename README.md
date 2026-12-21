@@ -229,6 +229,8 @@ const features = app.remoteConfig?.features ?? {};
 
 > Nacos 配置内容需为合法 JSON 对象。非 JSON 对象内容会触发 warn 日志并保留上一版配置。
 > `app.remoteConfig` 使用稳定对象引用；配置订阅更新时会原地刷新内容，因此已持有该对象引用的代码也能看到最新字段。
+> 启用了配置订阅且初始拉取没有得到有效配置时，`app.remoteConfig` 初始为空对象，随后由订阅更新。
+> 配置中心通过空 tenant 访问默认的 `public` 命名空间，服务注册和发现仍使用 `public`。
 
 ### `createNacosBootstrapProvider(options)`
 
