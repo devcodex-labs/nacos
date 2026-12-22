@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { VextApp, VextPluginContext } from "vextjs";
 
 const mockGetConfig = vi.fn();
-const mockSubscribe = vi.fn();
+const mockSubscribe = vi.fn<(source: { dataId: string; group: string }, listener: (value: unknown) => void) => void>();
 const mockCloseConfig = vi.fn();
 const mockReady = vi.fn();
 const mockRegisterInstance = vi.fn();
@@ -10,30 +10,30 @@ const mockSelectInstances = vi.fn();
 const mockDeregisterInstance = vi.fn();
 const mockCloseNaming = vi.fn();
 const mockLoadNacosModule = vi.fn();
-const mockNacosConfigClient = vi.fn(() => ({
+const mockNacosConfigClient = vi.fn(function () { return {
   getConfig: mockGetConfig,
   subscribe: mockSubscribe,
   close: mockCloseConfig,
-}));
-const mockNacosNamingClient = vi.fn(() => ({
+  on: vi.fn(),
+  unSubscribe: vi.fn(),
+}; });
+const mockNacosNamingClient = vi.fn(function () { return {
   ready: mockReady,
   registerInstance: mockRegisterInstance,
   selectInstances: mockSelectInstances,
   deregisterInstance: mockDeregisterInstance,
   close: mockCloseNaming,
-}));
+  on: vi.fn(),
+}; });
 
 vi.mock("nacos", () => {
   mockLoadNacosModule();
   return {
-    NacosConfigClient: mockNacosConfigClient,
+    DataClient: mockNacosConfigClient,
+    ClientWorker: class {},
     NacosNamingClient: mockNacosNamingClient,
   };
 });
-
-vi.mock("vextjs", () => ({
-  definePlugin: (plugin: unknown) => plugin,
-}));
 
 import {
   createNacosBootstrapProvider,
@@ -45,8 +45,10 @@ const setupContext = { signal: new AbortController().signal };
 
 function createAppMock(nacos: NacosPluginOptions) {
   const closeHandlers: Array<() => Promise<void> | void> = [];
+  const readyHandlers: Array<() => Promise<void> | void> = [];
+  const beforeListen: Array<() => void> = [];
   const app = {
-    config: { nacos },
+    config: { nacos, port: 3015 },
     logger: {
       debug: vi.fn(),
       info: vi.fn(),
@@ -59,6 +61,11 @@ function createAppMock(nacos: NacosPluginOptions) {
       }
       (app as Record<string, unknown>)[key] = value;
     }),
+    hooks: { on: vi.fn((_name: string, handler: () => void) => {
+      beforeListen.push(handler);
+      return () => { beforeListen.splice(beforeListen.indexOf(handler), 1); };
+    }) },
+    onReady: vi.fn((handler: () => Promise<void> | void) => { readyHandlers.push(handler); }),
     onClose: vi.fn((handler: () => Promise<void> | void) => {
       closeHandlers.push(handler);
     }),
@@ -66,7 +73,7 @@ function createAppMock(nacos: NacosPluginOptions) {
 
   return {
     app: app as typeof app & VextPluginContext & Pick<VextApp, "nacos" | "remoteConfig">,
-    closeHandlers,
+    closeHandlers, readyHandlers, beforeListen,
   };
 }
 
@@ -323,7 +330,7 @@ describe("nacosPlugin", () => {
     subscribers.get("db.json@admin-service")?.("not json");
 
     expect(app.logger.warn).toHaveBeenCalledWith(
-      expect.stringContaining("Config parse failed for db.json@admin-service"),
+      expect.stringContaining("Config parse failed or update rejected"),
     );
     expect(app.remoteConfig).toEqual({
       logger: { level: "info" },
@@ -429,3 +436,174 @@ describe("nacosPlugin", () => {
   });
 });
 
+
+
+describe("V1.2 configuration and lifecycle", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetConfig.mockResolvedValue(null);
+    mockReady.mockResolvedValue(undefined);
+    mockSelectInstances.mockResolvedValue([]);
+    mockCloseConfig.mockResolvedValue(undefined);
+    mockCloseNaming.mockResolvedValue(undefined);
+    mockRegisterInstance.mockResolvedValue(undefined);
+    mockDeregisterInstance.mockResolvedValue(undefined);
+    mockSubscribe.mockImplementation(() => undefined);
+  });
+
+  it("reads context configuration once per source and preserves repeated precedence", async () => {
+    const provider = createNacosBootstrapProvider({ allowKeys: ["limits"] });
+    const input = { serverAddr: " 127.0.0.1 ", bootstrap: { configs: [
+      { dataId: "one.json" }, { dataId: "two.json" }, { dataId: "one.json" },
+    ] } };
+    mockGetConfig.mockResolvedValueOnce('{"limits":{"page":1,"items":[1]}}')
+      .mockResolvedValueOnce('{"limits":{"page":2,"items":[2,3],"count":4}}');
+    const ctx = { baseConfig: { nacos: input }, signal: setupContext.signal };
+    await expect(provider.load({ ...ctx, command: "build" })).resolves.toBeNull();
+    expect(mockNacosConfigClient).not.toHaveBeenCalled();
+    await expect(provider.load({ ...ctx, command: "start" })).resolves.toEqual({
+      limits: { page: 1, items: [1], count: 4 },
+    });
+    expect(mockGetConfig).toHaveBeenCalledTimes(2);
+    expect(mockNacosConfigClient).toHaveBeenCalledWith(expect.objectContaining({ serverAddr: "127.0.0.1:8848" }));
+  });
+
+  it.each([
+    '{"nacos":{"enabled":false}}',
+    '{"nested":[{"__proto__":{"unsafe":true}}]}',
+    '{"count":1e400}',
+    '[]',
+    ' ',
+  ])("rejects a context source that cannot supply a safe bootstrap patch (%s)", async (document) => {
+    mockGetConfig.mockResolvedValue(document);
+    const provider = createNacosBootstrapProvider();
+    await expect(provider.load({
+      command: "start", signal: setupContext.signal,
+      baseConfig: { nacos: { serverAddr: "127.0.0.1", bootstrap: { config: { dataId: "one" } } } },
+    })).rejects.toThrow();
+    expect(mockCloseConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects a mixed factory call and allows the historical zero deadline", async () => {
+    expect(() => createNacosBootstrapProvider({
+      config: { dataId: "one" }, allowKeys: ["x"],
+    } as never)).toThrow("requires serverAddr");
+    const legacy = createNacosBootstrapProvider({
+      serverAddr: "127.0.0.1", config: { dataId: "one" }, timeoutMs: 0,
+    });
+    await expect(legacy.load()).resolves.toEqual({});
+  });
+
+  it("times out a pending legacy read, closes once and observes its late rejection", async () => {
+    let rejectRead!: (reason: Error) => void;
+    mockGetConfig.mockReturnValue(new Promise((_, reject) => { rejectRead = reject; }));
+    const provider = createNacosBootstrapProvider({
+      serverAddr: "127.0.0.1", config: { dataId: "one" }, timeoutMs: 20,
+    });
+    await expect(provider.load()).rejects.toThrow("timed out");
+    rejectRead(new Error("late upstream details"));
+    expect(mockCloseConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not register in discovery-only mode, coalesces discovery and formats IPv6", async () => {
+    const { app, closeHandlers } = createAppMock({ serverAddr: "127.0.0.1", discovery: true });
+    mockSelectInstances.mockResolvedValue([{ ip: "::1", port: 4100 }]);
+    await nacosPlugin().setup(app, setupContext);
+    expect(await Promise.all([app.nacos!.discover("peer"), app.nacos!.discover("peer")]))
+      .toEqual(["http://[::1]:4100", "http://[::1]:4100"]);
+    expect(mockSelectInstances).toHaveBeenCalledTimes(1);
+    await closeHandlers[0]!();
+    expect(mockRegisterInstance).not.toHaveBeenCalled();
+    expect(mockDeregisterInstance).not.toHaveBeenCalled();
+  });
+
+  it("coalesces the SDK query and chooses an instance independently per caller", async () => {
+    const { app, closeHandlers } = createAppMock({ serverAddr: "127.0.0.1", discovery: true });
+    mockSelectInstances.mockResolvedValue([{ ip: "127.0.0.1", port: 4100 }, { ip: "127.0.0.1", port: 4101 }]);
+    await nacosPlugin().setup(app, setupContext);
+    const random = vi.spyOn(Math, "random").mockReturnValueOnce(0).mockReturnValueOnce(0.9);
+    try {
+      expect(await Promise.all([app.nacos!.discover("peer"), app.nacos!.discover("peer")]))
+        .toEqual(["http://127.0.0.1:4100", "http://127.0.0.1:4101"]);
+      expect(mockSelectInstances).toHaveBeenCalledTimes(1);
+    } finally {
+      random.mockRestore();
+      await closeHandlers[0]!();
+    }
+  });
+
+  it("rejects the application waiter immediately and drains the SDK query before close", async () => {
+    const { app, closeHandlers } = createAppMock({ serverAddr: "127.0.0.1", discovery: true });
+    let finishQuery!: (hosts: Array<{ ip: string; port: number }>) => void;
+    mockSelectInstances.mockReturnValue(new Promise(resolve => { finishQuery = resolve; }));
+    await nacosPlugin().setup(app, setupContext);
+    const query = app.nacos!.discover("peer");
+    const rejected = expect(query).rejects.toThrow("cancelled");
+    await Promise.resolve();
+    expect(mockSelectInstances).toHaveBeenCalledTimes(1);
+    const closed = closeHandlers[0]!();
+    await rejected;
+    expect(mockCloseNaming).not.toHaveBeenCalled();
+    finishQuery([{ ip: "127.0.0.1", port: 4100 }]);
+    await closed;
+    expect(mockCloseNaming).toHaveBeenCalledTimes(1);
+  });
+
+  it("registers ready only after the listener marker, uses the app port, and reuses close", async () => {
+    const { app, beforeListen, readyHandlers, closeHandlers } = createAppMock({
+      serverAddr: "127.0.0.1", service: { name: "peer", ip: "127.0.0.1" }, registrationMode: "ready",
+    });
+    await nacosPlugin().setup(app, setupContext);
+    await readyHandlers[0]!();
+    expect(mockRegisterInstance).not.toHaveBeenCalled();
+    beforeListen[0]!();
+    await readyHandlers[0]!();
+    expect(mockRegisterInstance).toHaveBeenCalledWith("peer", expect.objectContaining({ port: 3015 }), "DEFAULT_GROUP");
+    const close = closeHandlers[0]!;
+    expect(close()).toBe(close());
+    await close();
+    expect(mockDeregisterInstance).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps dynamic config available when ready registration fails without leaking the SDK error", async () => {
+    const { app, beforeListen, readyHandlers, closeHandlers } = createAppMock({
+      serverAddr: "127.0.0.1", service: { name: "peer", ip: "127.0.0.1" },
+      registrationMode: "ready", config: { dataId: "feature" },
+    });
+    mockRegisterInstance.mockRejectedValue(new Error("SYNTH_SECRET"));
+    mockGetConfig.mockResolvedValue('{"enabled":true}');
+    await nacosPlugin().setup(app, setupContext);
+    beforeListen[0]!();
+    await readyHandlers[0]!();
+    await expect(app.nacos!.discover("peer")).rejects.toThrow("unavailable");
+    expect(app.remoteConfig).toEqual({ enabled: true });
+    expect(JSON.stringify(vi.mocked(app.logger.warn).mock.calls)).not.toContain("SYNTH_SECRET");
+    expect(mockCloseNaming).toHaveBeenCalledTimes(1);
+    await closeHandlers[0]!();
+    expect(mockCloseConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores a lower-priority value on null and discards late callbacks", async () => {
+    const { app, closeHandlers } = createAppMock({
+      serverAddr: "127.0.0.1", configs: [{ dataId: "base" }, { dataId: "over" }],
+    });
+    mockGetConfig.mockResolvedValueOnce('{"value":1}').mockResolvedValueOnce('{"value":2}');
+    await nacosPlugin().setup(app, setupContext);
+    const stable = app.remoteConfig;
+    const listener = mockSubscribe.mock.calls[1]![1] as (value: unknown) => void;
+    listener(null);
+    expect(stable).toEqual({ value: 1 });
+    await closeHandlers[0]!();
+    listener('{"value":3}');
+    expect(app.remoteConfig).toBe(stable);
+    expect(stable).toEqual({ value: 1 });
+  });
+
+  it("cleans up after a synchronous subscription failure", async () => {
+    const { app } = createAppMock({ serverAddr: "127.0.0.1", config: { dataId: "one" } });
+    mockSubscribe.mockImplementation(() => { throw new Error("SYNTH_SECRET"); });
+    await expect(nacosPlugin().setup(app, setupContext)).rejects.toThrow("setup failed");
+    expect(mockCloseConfig).toHaveBeenCalledTimes(1);
+    expect(app.extend).not.toHaveBeenCalled();
+  });
+});

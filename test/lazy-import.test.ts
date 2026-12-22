@@ -5,29 +5,28 @@ import type { NacosPluginOptions } from "../src/index.js";
 const setupContext = { signal: new AbortController().signal };
 
 const mockLoadNacosModule = vi.fn();
-const mockNacosConfigClient = vi.fn(() => ({
+const mockNacosConfigClient = vi.fn(function () { return {
   getConfig: vi.fn(async () => JSON.stringify({ ok: true })),
   subscribe: vi.fn(),
   close: vi.fn(),
-}));
-const mockNacosNamingClient = vi.fn(() => ({
+  on: vi.fn(),
+  unSubscribe: vi.fn(),
+}; });
+const mockNacosNamingClient = vi.fn(function () { return {
   ready: vi.fn(),
   registerInstance: vi.fn(),
   selectInstances: vi.fn(),
   deregisterInstance: vi.fn(),
-}));
+}; });
 
 vi.mock("nacos", () => {
   mockLoadNacosModule();
   return {
-    NacosConfigClient: mockNacosConfigClient,
+    DataClient: mockNacosConfigClient,
+    ClientWorker: class {},
     NacosNamingClient: mockNacosNamingClient,
   };
 });
-
-vi.mock("vextjs", () => ({
-  definePlugin: (plugin: unknown) => plugin,
-}));
 
 function createAppMock(nacos: NacosPluginOptions) {
   const app = {

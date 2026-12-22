@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.0] — 2026-12-22
+
+- Add a context-based Bootstrap Provider using `nacos.bootstrap`, with an optional top-level allowlist and a single read budget. The explicit Provider and direct `load()` remain available.
+- Enable discovery without registration, fall back to the application's resolved port when an instance port is omitted, and add opt-in single-process `ready` registration. The default remains `setup`.
+- Keep the plugin's original extensions and runtime source order. Validate incoming JSON, isolate late updates, and sanitize plugin diagnostics. Existing connection settings, namespace IDs, groups and Data IDs can remain in place.
+- Split ESM and CommonJS declarations and keep VextJS as an optional peer. The acceptance baseline is the npm VextJS 2.2.1 package, Node 24 and an isolated Nacos Server 2.5.2.
+- Keep the stock SDK 2.6.3. Its discovery cache can retain the last removed instance, and operations can outlive the caller's deadline. Verbose debug can expose config bodies. The stock Naming error handler can also emit part of a malformed response to stderr with debug disabled.
+- Keep historical disk snapshot fallback for explicit Bootstrap and runtime config. A legacy Provider read a snapshot seeded from a different address when its configured endpoint was unreachable. Context mode bypasses disk snapshots. The legacy snapshot isolation and Naming stderr limitations remain in this release.
+- On isolated Nacos 2.5.2 with default authentication enabled, both 0.2.12 and the 0.3.0 candidate read configuration with the same valid least-privilege account. The wrong-password control returned HTTP 403. The earlier candidate rejection did not recur under the original test shape. Its cause remains unknown.
+
 All notable changes to `@devcodex/nacos` will be documented in this file.
 
 ## [Unreleased]
